@@ -16,42 +16,63 @@ Tabela:
     );
 """
 
+import os
 import socket
 import threading
 import json
 import time
 from datetime import datetime
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 import pymysql
 from pymysql.cursors import DictCursor
 
 # =============================================================================
-# CONFIGURAÇÕES
+# CONFIGURAÇÕES (via variáveis de ambiente para containers)
 # =============================================================================
-DB_CONFIG = {
-    "host": "localhost",
-    "user": "root",
-    "password": "root",
-    "database": "dana_posts",
-    "charset": "utf8mb4",
-    "cursorclass": DictCursor
-}
-
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_USER = os.getenv("DB_USER", "root")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "root")
+DB_NAME = os.getenv("DB_NAME", "dana_posts")
+DB_PORT = int(os.getenv("DB_PORT", "3306"))
+PORT = int(os.getenv("SERVER_PORT", "8080"))
 SERVER_NAME = "DanaLikeServer/1.0"
 DEBUG_MSG = "[Server] -"
-PORT = 8080
+
+DB_CONFIG = {
+    "host": DB_HOST,
+    "user": DB_USER,
+    "password": DB_PASSWORD,
+    "database": DB_NAME,
+    "port": DB_PORT,
+    "charset": "utf8mb4",
+    "cursorclass": DictCursor,
+    "autocommit": False
+}
 
 # =============================================================================
-# REPOSITÓRIO (equivalente a PostsRepository)
+# REPOSITÓRIO (conexão lazy + retry)
 # =============================================================================
 class PostsRepository:
     def __init__(self):
-        self._connect()
+        self.conn = None
 
-    def _connect(self):
-        self.conn = pymysql.connect(**DB_CONFIG)
+    def _connect(self, max_retries=10, delay=2):
+        """Tenta conectar no MySQL com retry e backoff."""
+        for attempt in range(1, max_retries + 1):
+            try:
+                self.conn = pymysql.connect(**DB_CONFIG)
+                print(f"{DEBUG_MSG} Connected to MySQL at {DB_HOST}:{DB_PORT} (attempt {attempt})", flush=True)
+                return
+            except Exception as e:
+                print(f"{DEBUG_MSG} DB connection attempt {attempt}/{max_retries} failed: {e}", flush=True)
+                if attempt < max_retries:
+                    time.sleep(delay)
+                else:
+                    raise
 
     def _ensure_conn(self):
+        if self.conn is None:
+            self._connect()
         try:
             self.conn.ping(reconnect=True)
         except Exception:
@@ -60,13 +81,13 @@ class PostsRepository:
     def get_posts(self):
         self._ensure_conn()
         with self.conn.cursor() as cur:
-            cur.execute("SELECT * FROM posts ORDER BY created_at DESC LIMIT 5;")
+            cur.execute("SELECT * FROM posts ORDER BY created_at DESC")
             return cur.fetchall()
 
     def get_user_feed(self, user_id: int):
         self._ensure_conn()
         with self.conn.cursor() as cur:
-            cur.execute("SELECT * FROM posts WHERE userId <> %s ORDER BY created_at DESC LIMIT 5;", (user_id,))
+            cur.execute("SELECT * FROM posts WHERE userId = %s ORDER BY created_at DESC", (user_id,))
             return cur.fetchall()
 
     def get_post_by_id(self, post_id: int):
@@ -86,7 +107,7 @@ class PostsRepository:
             return cur.lastrowid
 
 # =============================================================================
-# LATENCY STORE (equivalente a libs.krabs.LatencyStore)
+# LATENCY STORE
 # =============================================================================
 class LatencyStore:
     def __init__(self):
@@ -110,7 +131,7 @@ class LatencyStore:
         return int((datetime.now() - start).total_seconds() * 1000)
 
 # =============================================================================
-# HTTP UTILS (equivalente a libs.network.http.HTTPUtil)
+# HTTP UTILS
 # =============================================================================
 class HTTPMessage:
     def __init__(self, command, resource, query_string, mime_type, post_data, headers, socket_obj):
@@ -132,17 +153,18 @@ class HTTPResponse:
         self.body = body
 
 # =============================================================================
-# SERVIDOR (equivalente ao component provides Server)
+# SERVIDOR
 # =============================================================================
 class WebServer:
     def __init__(self):
         self.service_status = False
-        self.repo = PostsRepository()
+        self.repo = PostsRepository()  # lazy: não conecta ainda
         self.ls = LatencyStore()
         self.logger_lock = threading.Lock()
 
     def log(self, msg: str):
-        with self.logger_lock: print(f"{DEBUG_MSG} {msg}")
+        with self.logger_lock:
+            print(f"{DEBUG_MSG} {msg}", flush=True)
 
     def start(self, port: int):
         host = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -163,7 +185,6 @@ class WebServer:
                 client_sock, client_addr = host.accept()
             except OSError:
                 break
-            # asynch::handleRequest(client) — dispara thread daemon, sem gerenciar ciclo de vida
             t = threading.Thread(target=self.handle_request, args=(client_sock, client_addr), daemon=True)
             t.start()
 
@@ -190,7 +211,6 @@ class WebServer:
                 pass
 
     def read_http_request(self, sock: socket.socket) -> HTTPMessage:
-        # Lê headers
         data = b""
         while b"\r\n\r\n" not in data:
             chunk = sock.recv(4096)
@@ -199,9 +219,13 @@ class WebServer:
             data += chunk
 
         header_end = data.find(b"\r\n\r\n")
-        headers_raw = data[:header_end].decode("utf-8", errors="replace")
-        body_raw = data[header_end + 4:]
+        if header_end == -1:
+            header_end = len(data)
+            body_raw = b""
+        else:
+            body_raw = data[header_end + 4:]
 
+        headers_raw = data[:header_end].decode("utf-8", errors="replace")
         lines = headers_raw.split("\r\n")
         request_line = lines[0]
         parts = request_line.split()
@@ -226,7 +250,6 @@ class WebServer:
                 if k == "content-length":
                     content_length = int(v)
 
-        # Lê body se necessário
         post_data = b""
         if content_length > 0:
             post_data = body_raw
@@ -309,7 +332,6 @@ class WebServer:
             except Exception as e:
                 return self.build200(req, json.dumps({"error": str(e)}))
 
-        # Ignora adaptação conforme solicitado
         return None
 
     def build200(self, request, body: str):
@@ -335,9 +357,6 @@ class WebServer:
             sock.sendall(response.body.encode("utf-8"))
 
 
-# =============================================================================
-# ENTRY POINT
-# =============================================================================
 if __name__ == "__main__":
     server = WebServer()
     try:
